@@ -13,10 +13,12 @@ Alleen standaardbibliotheek, geen extra packages nodig.
 
 import csv
 import gzip
+import http.client
 import json
 import os
 import re
 import sys
+import time
 import urllib.request
 import xml.etree.ElementTree as ET
 from collections import Counter
@@ -40,6 +42,9 @@ MISSING_DAYS = int(os.environ.get("MISSING_DAYS", "14"))
 # Veiligheidsremmen
 MIN_PRODUCTS = int(os.environ.get("MIN_PRODUCTS", "5000"))
 MAX_DROP_PCT = float(os.environ.get("MAX_DROP_PCT", "20"))
+
+# Wachttijden in seconden voor een nieuwe poging als de bronfeed niet goed binnenkomt.
+RETRY_WAITS = [int(x) for x in os.environ.get("RETRY_WAITS", "60,300,600").split(",") if x.strip()]
 
 NS_G = "http://base.google.com/ns/1.0"
 NS_ATOM = "http://www.w3.org/2005/Atom"
@@ -125,13 +130,49 @@ def fix_url(url: str) -> str:
     return url
 
 
+def check_source(path: str) -> str:
+    """Leeg = bruikbare XML. Anders een korte omschrijving van wat er mis is."""
+    with open(path, "rb") as fh:
+        head = fh.read(20000).decode("utf-8", "replace")
+    if not head.strip():
+        return "leeg antwoord"
+    if re.match(r"\s*(<!doctype html|<html)", head, re.I):
+        title = re.search(r"<title[^>]*>(.*?)</title>", head, re.I | re.S)
+        return f"HTML-pagina in plaats van XML (paginatitel: {clean_text(title.group(1)) if title else 'geen'})"
+    try:
+        for _, el in ET.iterparse(path, events=("end",)):
+            if el.tag in ITEM_TAGS:
+                el.clear()
+    except ET.ParseError as exc:
+        return f"ongeldige of afgebroken XML ({exc}); begint met: {clean_text(head)[:200]!r}"
+    return ""
+
+
 def download(url: str) -> str:
+    """Haalt de bronfeed op; bij een fout of ongeldige XML opnieuw na de wachttijden in RETRY_WAITS."""
     path = os.path.join(OUT_DIR, "source.xml")
-    req = urllib.request.Request(url, headers={"User-Agent": "meesterslijpers-openai-feed/1.0"})
-    with urllib.request.urlopen(req, timeout=300) as resp, open(path, "wb") as fh:
-        while chunk := resp.read(1 << 20):
-            fh.write(chunk)
-    return path
+    problem = ""
+    for attempt, wait in enumerate([0, *RETRY_WAITS], start=1):
+        if wait:
+            print(f"Nieuwe poging over {wait} seconden...", flush=True)
+            time.sleep(wait)
+        info = ""
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "meesterslijpers-openai-feed/1.0"})
+            with urllib.request.urlopen(req, timeout=300) as resp, open(path, "wb") as fh:
+                info = (f"status {resp.status}, type {resp.headers.get('Content-Type')}, "
+                        f"server {resp.headers.get('Server')}")
+                while chunk := resp.read(1 << 20):
+                    fh.write(chunk)
+            problem = check_source(path)
+        except (OSError, http.client.HTTPException) as exc:
+            problem = f"ophalen mislukt: {exc}"
+        if not problem:
+            print(f"Bronfeed opgehaald bij poging {attempt}.")
+            return path
+        print(f"Poging {attempt} mislukt: {problem} [{info or 'geen antwoord'}, {datetime.now(timezone.utc):%H:%M:%S} UTC]", flush=True)
+    sys.exit(f"FOUT: bronfeed na {len(RETRY_WAITS) + 1} pogingen niet bruikbaar: {problem}. "
+             "Niet gepubliceerd; de vorige feed blijft online.")
 
 
 def count_ids(source_path: str) -> Counter:
